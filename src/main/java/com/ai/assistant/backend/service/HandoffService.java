@@ -1,5 +1,6 @@
 package com.ai.assistant.backend.service;
 
+import com.ai.assistant.backend.ai.SessionManager;
 import com.ai.assistant.backend.converter.DtoConverter;
 import com.ai.assistant.backend.domain.entity.CallSession;
 import com.ai.assistant.backend.domain.entity.HandoffRequest;
@@ -18,6 +19,7 @@ import com.ai.assistant.backend.response.RepresentativeResponse;
 import com.ai.assistant.backend.response.WaitingTimeResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -35,17 +37,29 @@ public class HandoffService {
     private final CallSessionRepository callSessionRepository;
     private final DashboardNotifier dashboardNotifier;
     private final DtoConverter dtoConverter;
+    private final SessionManager sessionManager;
 
     public HandoffService(HandoffRequestRepository handoffRequestRepository,
                           RepresentativeRepository representativeRepository,
                           CallSessionRepository callSessionRepository,
                           DashboardNotifier dashboardNotifier,
                           DtoConverter dtoConverter) {
+        this(handoffRequestRepository, representativeRepository, callSessionRepository, dashboardNotifier, dtoConverter, null);
+    }
+
+    @Autowired
+    public HandoffService(HandoffRequestRepository handoffRequestRepository,
+                          RepresentativeRepository representativeRepository,
+                          CallSessionRepository callSessionRepository,
+                          DashboardNotifier dashboardNotifier,
+                          DtoConverter dtoConverter,
+                          @Autowired(required = false) SessionManager sessionManager) {
         this.handoffRequestRepository = handoffRequestRepository;
         this.representativeRepository = representativeRepository;
         this.callSessionRepository = callSessionRepository;
         this.dashboardNotifier = dashboardNotifier;
         this.dtoConverter = dtoConverter;
+        this.sessionManager = sessionManager;
     }
 
     /**
@@ -155,7 +169,8 @@ public class HandoffService {
 
     /**
      * Customer Choice B: Request a callback.
-     * Records callback phone number and customer preference.
+     * Records callback phone number, sets customer choice to CALLBACK_REQUESTED,
+     * disconnects/completes the active call session and clears in-memory conversation state.
      */
     @Transactional
     public HandoffResponse requestCallback(String sessionToken, CustomerHandoffChoiceRequest choiceRequest) {
@@ -171,6 +186,19 @@ public class HandoffService {
 
         HandoffRequest saved = handoffRequestRepository.save(handoff);
 
+        // Disconnect/complete call session now that callback is logged
+        callSessionRepository.findBySessionToken(sessionToken).ifPresent(s -> {
+            s.setStatus(CallSession.CallStatus.COMPLETED);
+            callSessionRepository.save(s);
+            dashboardNotifier.notifyCallSessionUpdated(dtoConverter.toCallSessionResponse(s));
+            log.info("Disconnected call session [{}] following callback request", sessionToken);
+        });
+
+        // Clear active conversation history cache
+        if (sessionManager != null) {
+            sessionManager.clearSession(sessionToken);
+        }
+
         WaitingTimeResponse waitingTime = WaitingTimeResponse.builder()
                 .estimatedWaitSeconds(null)
                 .displayMessage("Callback scheduled. A representative will call you shortly.")
@@ -185,12 +213,13 @@ public class HandoffService {
         dashboardNotifier.notifyHandoffUpdated(response);
         dashboardNotifier.notifyCustomerHandoff(sessionToken, response);
 
-        log.info("Session [{}] requested callback to phone [{}]", sessionToken, saved.getCustomerPhone());
+        log.info("Session [{}] requested callback to phone [{}] and disconnected session", sessionToken, saved.getCustomerPhone());
         return response;
     }
 
     /**
      * Customer Choice C: Cancel the handoff request.
+     * Disconnects the call session and clears active session memory.
      */
     @Transactional
     public HandoffResponse cancelHandoff(String sessionToken) {
@@ -212,6 +241,18 @@ public class HandoffService {
 
         HandoffRequest saved = handoffRequestRepository.save(handoff);
 
+        // Disconnect/complete call session upon cancellation
+        callSessionRepository.findBySessionToken(sessionToken).ifPresent(s -> {
+            s.setStatus(CallSession.CallStatus.COMPLETED);
+            callSessionRepository.save(s);
+            dashboardNotifier.notifyCallSessionUpdated(dtoConverter.toCallSessionResponse(s));
+            log.info("Completed call session [{}] following handoff cancellation", sessionToken);
+        });
+
+        if (sessionManager != null) {
+            sessionManager.clearSession(sessionToken);
+        }
+
         WaitingTimeResponse waitingTime = WaitingTimeResponse.builder()
                 .estimatedWaitSeconds(0L)
                 .displayMessage("Handoff cancelled by customer.")
@@ -225,7 +266,7 @@ public class HandoffService {
         dashboardNotifier.notifyHandoffUpdated(response);
         dashboardNotifier.notifyCustomerHandoff(sessionToken, response);
 
-        log.info("Session [{}] cancelled handoff request [{}]", sessionToken, saved.getId());
+        log.info("Session [{}] cancelled handoff request [{}] and disconnected session", sessionToken, saved.getId());
         return response;
     }
 
@@ -316,6 +357,13 @@ public class HandoffService {
         }
 
         HandoffRequest saved = handoffRequestRepository.save(handoff);
+
+        // Also complete the linked call session if active
+        callSessionRepository.findBySessionToken(saved.getSessionToken()).ifPresent(s -> {
+            s.setStatus(CallSession.CallStatus.COMPLETED);
+            callSessionRepository.save(s);
+            dashboardNotifier.notifyCallSessionUpdated(dtoConverter.toCallSessionResponse(s));
+        });
 
         String repName = getRepresentativeName(saved.getAssignedRepresentativeId());
         WaitingTimeResponse waitingTime = WaitingTimeResponse.builder()
@@ -478,72 +526,15 @@ public class HandoffService {
         return dtoConverter.toRepresentativeResponse(saved);
     }
 
-    @Transactional
-    public RepresentativeResponse registerRepresentative(UUID tenantId, String name, String email,
-                                                          int maxConcurrentChats, int avgHandleTimeSeconds) {
-        UUID effectiveTenant = tenantId != null ? tenantId : DEFAULT_TENANT_ID;
-
-        Representative rep = Representative.builder()
-                .tenantId(effectiveTenant)
-                .name(name)
-                .email(email)
-                .status(RepresentativeStatus.AVAILABLE)
-                .activeHandoffCount(0)
-                .maxConcurrentChats(maxConcurrentChats > 0 ? maxConcurrentChats : 3)
-                .averageHandleTimeSeconds(avgHandleTimeSeconds > 0 ? avgHandleTimeSeconds : 300)
-                .build();
-
-        Representative saved = representativeRepository.save(rep);
-        log.info("Registered new representative [{}] for tenant [{}]", name, effectiveTenant);
-        return dtoConverter.toRepresentativeResponse(saved);
-    }
-
-    // --- Helpers ---
-
-    /**
-     * Resolves the handoff for a given sessionToken.
-     * Prevents IncorrectResultSizeDataAccessException when multiple handoff records exist for one session,
-     * while retaining full backward compatibility with single-result or legacy repository mocks.
-     */
-    private Optional<HandoffRequest> findHandoffForSession(String sessionToken) {
-        try {
-            Optional<HandoffRequest> first = handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(sessionToken);
-            if (first != null && first.isPresent()) {
-                return first;
-            }
-        } catch (Exception ignored) {}
-
-        try {
-            Optional<HandoffRequest> single = handoffRequestRepository.findBySessionToken(sessionToken);
-            if (single != null && single.isPresent()) {
-                return single;
-            }
-        } catch (Exception ignored) {}
-
-        try {
-            List<HandoffRequest> list = handoffRequestRepository.findBySessionTokenOrderByCreatedAtDesc(sessionToken);
-            if (list != null && !list.isEmpty()) {
-                return Optional.of(list.get(0));
-            }
-        } catch (Exception ignored) {}
-
-        return Optional.empty();
-    }
+    // --- Helper Methods ---
 
     private HandoffRequest getActiveHandoffByToken(String sessionToken) {
-        // If multiple records exist, prioritize active ones (PENDING / IN_PROGRESS)
-        try {
-            List<HandoffRequest> list = handoffRequestRepository.findBySessionTokenOrderByCreatedAtDesc(sessionToken);
-            if (list != null && !list.isEmpty()) {
-                return list.stream()
-                        .filter(h -> h.getStatus() == HandoffStatus.PENDING || h.getStatus() == HandoffStatus.IN_PROGRESS)
-                        .findFirst()
-                        .orElse(list.get(0));
-            }
-        } catch (Exception ignored) {}
-
         return findHandoffForSession(sessionToken)
-                .orElseThrow(() -> new IllegalArgumentException("No active handoff found for session token: " + sessionToken));
+                .orElseThrow(() -> new IllegalArgumentException("No active handoff found for session: " + sessionToken));
+    }
+
+    private Optional<HandoffRequest> findHandoffForSession(String sessionToken) {
+        return handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(sessionToken);
     }
 
     private int countAvailableRepresentatives(UUID tenantId) {
@@ -554,31 +545,26 @@ public class HandoffService {
         return countAvailableRepresentatives(tenantId) > 0;
     }
 
-    private String getRepresentativeName(UUID representativeId) {
-        if (representativeId == null) return null;
-        return representativeRepository.findById(representativeId)
-                .map(Representative::getName)
-                .orElse(null);
+    private String getRepresentativeName(UUID repId) {
+        if (repId == null) return null;
+        return representativeRepository.findById(repId).map(Representative::getName).orElse(null);
     }
 
     private String synthesizeSummary(List<Map<String, Object>> transcript, String handoffReason) {
-        StringBuilder summary = new StringBuilder("Customer Conversation Summary:\n");
-        int userMsgCount = 0;
-        String latestUserQuery = "";
+        StringBuilder sb = new StringBuilder();
+        sb.append("Customer Conversation Summary (AI Generated):\n");
+        sb.append("Handoff Reason: ").append(handoffReason).append("\n\n");
 
+        int count = 0;
         for (Map<String, Object> msg : transcript) {
-            String role = String.valueOf(msg.get("role"));
-            String text = String.valueOf(msg.get("text"));
-            if ("user".equalsIgnoreCase(role)) {
-                userMsgCount++;
-                latestUserQuery = text;
-            }
+            String role = String.valueOf(msg.getOrDefault("role", "unknown")).toUpperCase();
+            String text = String.valueOf(msg.getOrDefault("text", ""));
+            if (text.length() > 140) text = text.substring(0, 137) + "...";
+            sb.append("[").append(role).append("]: ").append(text).append("\n");
+            count++;
+            if (count >= 6) break; // Keep summary concise
         }
 
-        summary.append("- Turns exchanged: ").append(transcript.size()).append(" (User messages: ").append(userMsgCount).append(")\n");
-        summary.append("- Latest Customer Inquiries: ").append(latestUserQuery).append("\n");
-        summary.append("- Trigger Reason for Handoff: ").append(handoffReason != null ? handoffReason : "User requested staff assistance");
-
-        return summary.toString();
+        return sb.toString();
     }
 }

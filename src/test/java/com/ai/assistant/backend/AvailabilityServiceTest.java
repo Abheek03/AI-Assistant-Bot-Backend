@@ -23,7 +23,6 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -46,10 +45,10 @@ class AvailabilityServiceTest {
     }
 
     @Test
-    @DisplayName("checkAvailability returns available when preferred slot has sufficient capacity")
-    void testCheckAvailabilityAvailable() {
+    @DisplayName("checkAvailability returns available when slot has capacity")
+    void testCheckAvailabilitySuccess() {
         LocalDate date = LocalDate.now().plusDays(1);
-        LocalTime time = LocalTime.of(19, 0);
+        LocalTime time = LocalTime.of(18, 0);
 
         AvailabilitySlot slot = AvailabilitySlot.builder()
                 .tenantId(tenantId)
@@ -57,7 +56,7 @@ class AvailabilityServiceTest {
                 .startTime(time)
                 .endTime(time.plusMinutes(30))
                 .totalCapacity(20)
-                .bookedCount(4)
+                .bookedCount(2)
                 .isBlocked(false)
                 .build();
 
@@ -74,6 +73,7 @@ class AvailabilityServiceTest {
         assertTrue(response.isAvailable());
         assertEquals(date, response.getDate());
         assertEquals(time, response.getRequestedTime());
+        assertFalse(response.isWaitlistSuggested());
     }
 
     @Test
@@ -144,5 +144,22 @@ class AvailabilityServiceTest {
         assertThrows(IllegalStateException.class, () ->
                 availabilityService.reserveCapacity(tenantId, date, time, 4)
         );
+    }
+
+    @Test
+    @DisplayName("reserveCapacity creates slot on-demand if time does not match regular interval")
+    void testReserveCapacityCreatesSlotOnDemand() {
+        LocalDate date = LocalDate.now().plusDays(1);
+        LocalTime adHocTime = LocalTime.of(10, 15);
+
+        when(slotRepository.findByTenantIdAndSlotDateOrderByStartTimeAsc(tenantId, date))
+                .thenReturn(List.of());
+        when(businessConfigRepository.findByTenantId(tenantId)).thenReturn(Optional.empty());
+        when(slotRepository.findByTenantIdAndSlotDateAndStartTime(tenantId, date, adHocTime))
+                .thenReturn(Optional.empty());
+        when(slotRepository.save(any(AvailabilitySlot.class))).thenAnswer(i -> i.getArgument(0));
+
+        assertDoesNotThrow(() -> availabilityService.reserveCapacity(tenantId, date, adHocTime, 2));
+        verify(slotRepository, atLeastOnce()).save(any(AvailabilitySlot.class));
     }
 }

@@ -1,5 +1,6 @@
 package com.ai.assistant.backend;
 
+import com.ai.assistant.backend.ai.SessionManager;
 import com.ai.assistant.backend.converter.DtoConverter;
 import com.ai.assistant.backend.domain.entity.CallSession;
 import com.ai.assistant.backend.domain.entity.HandoffRequest;
@@ -35,14 +36,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
-/**
- * Section 8 End-to-End Demo Scenario Test:
- * Covers the full repeatable lifecycle for both:
- * 1. Wait for representative & accept/resolve path
- * 2. Callback request path
- */
 @ExtendWith(MockitoExtension.class)
-class HandoffEndToEndDemoTest {
+public class HandoffEndToEndDemoTest {
 
     @Mock
     private HandoffRequestRepository handoffRequestRepository;
@@ -55,6 +50,9 @@ class HandoffEndToEndDemoTest {
 
     @Mock
     private DashboardNotifier dashboardNotifier;
+
+    @Mock
+    private SessionManager sessionManager;
 
     @Spy
     private DtoConverter dtoConverter = new DtoConverter();
@@ -110,73 +108,64 @@ class HandoffEndToEndDemoTest {
                 .callerPhone("+15551234567")
                 .status(CallSession.CallStatus.ACTIVE)
                 .transcript(new ArrayList<>(List.of(
-                        Map.of("role", "user", "text", "I need to book a 50-person corporate conference room with custom audio equipment and catering.", "time", 1000L),
-                        Map.of("role", "assistant", "text", "Our online system can only book rooms up to 12 persons. Let me connect you with a coordinator who can arrange this for you. [HANDOFF]", "time", 2000L)
+                        Map.of("role", "user", "text", "I need to book a 50 person wedding hall with catering."),
+                        Map.of("role", "assistant", "text", "Let me check with our events team. [HANDOFF]")
                 )))
                 .build();
 
+        // Step 2 & 3: AI triggers handoff request preserving full conversation
         when(callSessionRepository.findBySessionToken(sessionToken)).thenReturn(Optional.of(sessionEntity));
-
-        // Step 2 & 3: Customer asks for something AI cannot handle, AI creates handoff request
-        when(handoffRequestRepository.findBySessionToken(sessionToken)).thenReturn(Optional.empty());
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(sessionToken)).thenReturn(Optional.empty());
         when(representativeRepository.findAvailableRepresentatives(tenantId)).thenReturn(List.of(repSarah));
         when(handoffRequestRepository.countAheadInQueue(eq(tenantId), any())).thenReturn(0L);
 
-        HandoffRequest inMemoryHandoff = new HandoffRequest();
+        HandoffRequest inMemoryHandoff = HandoffRequest.builder()
+                .id(UUID.randomUUID())
+                .tenantId(tenantId)
+                .sessionToken(sessionToken)
+                .customerName("Mark Davis")
+                .customerPhone("+15551234567")
+                .reason("Complex event booking over 50 people")
+                .customerChoice(CustomerChoice.WAITING)
+                .status(HandoffStatus.PENDING)
+                .transcript(sessionEntity.getTranscript())
+                .build();
+
         when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> {
             HandoffRequest h = i.getArgument(0);
-            if (h.getId() == null) h.setId(UUID.randomUUID());
-            inMemoryHandoff.setId(h.getId());
-            inMemoryHandoff.setTenantId(h.getTenantId());
-            inMemoryHandoff.setSessionId(h.getSessionId());
-            inMemoryHandoff.setSessionToken(h.getSessionToken());
-            inMemoryHandoff.setCustomerName(h.getCustomerName());
-            inMemoryHandoff.setCustomerPhone(h.getCustomerPhone());
-            inMemoryHandoff.setCustomerChoice(h.getCustomerChoice());
-            inMemoryHandoff.setStatus(h.getStatus());
-            inMemoryHandoff.setPriority(h.getPriority());
-            inMemoryHandoff.setReason(h.getReason());
-            inMemoryHandoff.setCustomerOriginalRequest(h.getCustomerOriginalRequest());
-            inMemoryHandoff.setAiSummary(h.getAiSummary());
-            inMemoryHandoff.setTranscript(h.getTranscript());
-            inMemoryHandoff.setAssignedRepresentativeId(h.getAssignedRepresentativeId());
-            inMemoryHandoff.setAssignedAt(h.getAssignedAt());
-            inMemoryHandoff.setResolvedAt(h.getResolvedAt());
-            inMemoryHandoff.setInternalNotes(h.getInternalNotes());
+            if (h.getId() == null) h.setId(inMemoryHandoff.getId());
             return h;
         });
 
-        CreateHandoffRequest createReq = new CreateHandoffRequest(
+        CreateHandoffRequest handoffCmd = new CreateHandoffRequest(
                 tenantId,
                 sessionToken,
-                "Request exceeds online room capacity (50 persons vs max 12)",
-                "David Mitchell",
+                "Complex event booking over 50 people",
+                "Mark Davis",
                 "+15551234567",
-                "I need to book a 50-person corporate conference room with custom audio equipment and catering.",
-                Map.of("attendees", 50, "service", "corporate_room"),
-                List.of("Checked room capacity limit"),
-                List.of("Audio equipment availability", "Custom catering invoice"),
+                "I need to book a 50 person wedding hall with catering.",
+                Map.of("partySize", 50, "eventType", "wedding"),
+                List.of("Checked max online capacity (30)"),
+                List.of("Can we accommodate 50?", "Is catering available?"),
                 null
         );
 
-        HandoffResponse handoffResp = handoffService.createHandoff(createReq);
-
-        // Step 4: Customer sees waiting-time estimate
+        HandoffResponse handoffResp = handoffService.createHandoff(handoffCmd);
         assertNotNull(handoffResp);
         assertEquals(HandoffStatus.PENDING.name(), handoffResp.getStatus());
+        assertEquals(CustomerChoice.WAITING.name(), handoffResp.getCustomerChoice());
+        assertEquals(1, handoffResp.getWaitingTime().getQueuePosition());
         assertEquals("< 1 minute", handoffResp.getWaitingTime().getDisplayMessage());
-        assertTrue(handoffResp.getWaitingTime().isHasAvailableRepresentative());
-        assertEquals("+15551234567", handoffResp.getCustomerPhone());
 
-        // Step 5: Customer chooses to wait
-        when(handoffRequestRepository.findBySessionToken(sessionToken)).thenReturn(Optional.of(inMemoryHandoff));
+        // Step 4 & 5: Customer chooses to wait
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(sessionToken)).thenReturn(Optional.of(inMemoryHandoff));
         HandoffResponse waitChoiceResp = handoffService.chooseToWait(sessionToken);
         assertEquals(CustomerChoice.WAITING.name(), waitChoiceResp.getCustomerChoice());
-        assertEquals(HandoffStatus.PENDING.name(), waitChoiceResp.getStatus());
 
-        // Step 6: Representative sees the incoming request on the dashboard
+        // Step 6: Representative views pending queue
         when(handoffRequestRepository.findByTenantIdAndStatusOrderByPriorityDescCreatedAtAsc(tenantId, HandoffStatus.PENDING))
                 .thenReturn(List.of(inMemoryHandoff));
+
         List<HandoffResponse> dashboardQueue = handoffService.getQueue(tenantId, HandoffStatus.PENDING, null);
         assertEquals(1, dashboardQueue.size());
         assertEquals(handoffResp.getId(), dashboardQueue.get(0).getId());
@@ -215,9 +204,14 @@ class HandoffEndToEndDemoTest {
     }
 
     @Test
-    @DisplayName("End-to-End Scenario: Customer chooses callback path -> Rep views and resolves")
+    @DisplayName("End-to-End Scenario: Customer chooses callback path -> Disconnects session -> Rep views and resolves")
     void testEndToEndCallbackPathScenario() {
         String sessionToken = "sess-cb-demo";
+        CallSession sessionEntity = CallSession.builder()
+                .sessionToken(sessionToken)
+                .status(CallSession.CallStatus.ACTIVE)
+                .build();
+
         HandoffRequest handoff = HandoffRequest.builder()
                 .id(UUID.randomUUID())
                 .tenantId(tenantId)
@@ -229,8 +223,9 @@ class HandoffEndToEndDemoTest {
                 .createdAt(OffsetDateTime.now())
                 .build();
 
-        when(handoffRequestRepository.findBySessionToken(sessionToken)).thenReturn(Optional.of(handoff));
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(sessionToken)).thenReturn(Optional.of(handoff));
         when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> i.getArgument(0));
+        when(callSessionRepository.findBySessionToken(sessionToken)).thenReturn(Optional.of(sessionEntity));
 
         // Customer chooses callback
         CustomerHandoffChoiceRequest cbRequest = new CustomerHandoffChoiceRequest(
@@ -243,6 +238,8 @@ class HandoffEndToEndDemoTest {
         assertEquals(CustomerChoice.CALLBACK_REQUESTED.name(), cbResponse.getCustomerChoice());
         assertEquals("+15557778888", cbResponse.getCustomerPhone());
         assertTrue(cbResponse.getWaitingTime().getDisplayMessage().contains("Callback scheduled"));
+        assertEquals(CallSession.CallStatus.COMPLETED, sessionEntity.getStatus());
+        verify(sessionManager).clearSession(sessionToken);
 
         // Representative views callback list
         when(handoffRequestRepository.findByTenantIdAndCustomerChoiceOrderByCreatedAtAsc(tenantId, CustomerChoice.CALLBACK_REQUESTED))

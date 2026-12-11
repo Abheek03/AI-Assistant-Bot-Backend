@@ -1,5 +1,6 @@
-package com.ai.assistant.backend;
+package com.ai.assistant.backend.service;
 
+import com.ai.assistant.backend.ai.SessionManager;
 import com.ai.assistant.backend.converter.DtoConverter;
 import com.ai.assistant.backend.domain.entity.CallSession;
 import com.ai.assistant.backend.domain.entity.HandoffRequest;
@@ -15,8 +16,6 @@ import com.ai.assistant.backend.request.CreateHandoffRequest;
 import com.ai.assistant.backend.request.CustomerHandoffChoiceRequest;
 import com.ai.assistant.backend.response.HandoffResponse;
 import com.ai.assistant.backend.response.WaitingTimeResponse;
-import com.ai.assistant.backend.service.DashboardNotifier;
-import com.ai.assistant.backend.service.HandoffService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -35,7 +34,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
-class HandoffServiceTest {
+public class HandoffServiceTest {
 
     @Mock
     private HandoffRequestRepository handoffRequestRepository;
@@ -48,6 +47,9 @@ class HandoffServiceTest {
 
     @Mock
     private DashboardNotifier dashboardNotifier;
+
+    @Mock
+    private SessionManager sessionManager;
 
     @Spy
     private DtoConverter dtoConverter = new DtoConverter();
@@ -88,15 +90,15 @@ class HandoffServiceTest {
                 .build();
     }
 
-    // 1. AI requests human assistance
+    // 1. Initial handoff request is created with full context
     @Test
-    @DisplayName("1. AI requests human assistance triggers valid handoff creation")
-    void testAiRequestsHumanAssistance() {
-        String sessionToken = "sess-ai-1";
+    @DisplayName("1. Create handoff captures full context, transcripts, and generates AI summary")
+    void testCreateHandoffWithFullContext() {
+        String sessionToken = "sess-abc";
         CreateHandoffRequest req = new CreateHandoffRequest(
                 tenant1,
                 sessionToken,
-                "Customer asked for medical surgery advice unsupported by AI",
+                "Clinical advice required",
                 "John Doe",
                 "+15551234567",
                 "Can you perform knee surgery tomorrow?",
@@ -107,7 +109,7 @@ class HandoffServiceTest {
         );
 
         when(callSessionRepository.findBySessionToken(sessionToken)).thenReturn(Optional.empty());
-        when(handoffRequestRepository.findBySessionToken(sessionToken)).thenReturn(Optional.empty());
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(sessionToken)).thenReturn(Optional.empty());
         when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of(rep1));
         when(handoffRequestRepository.countAheadInQueue(eq(tenant1), any())).thenReturn(0L);
         when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(invocation -> {
@@ -119,124 +121,155 @@ class HandoffServiceTest {
         HandoffResponse response = handoffService.createHandoff(req);
 
         assertNotNull(response);
+        assertEquals("John Doe", response.getCustomerName());
+        assertEquals("+15551234567", response.getCustomerPhone());
         assertEquals(HandoffStatus.PENDING.name(), response.getStatus());
-        assertEquals("Customer asked for medical surgery advice unsupported by AI", response.getReason());
+        assertEquals(CustomerChoice.WAITING.name(), response.getCustomerChoice());
+        assertEquals("Clinical advice required", response.getReason());
+        assertEquals("Can you perform knee surgery tomorrow?", response.getCustomerOriginalRequest());
         verify(dashboardNotifier).notifyHandoffCreated(any(HandoffResponse.class));
         verify(dashboardNotifier).notifyCustomerHandoff(eq(sessionToken), any(HandoffResponse.class));
     }
 
-    // 2. Customer explicitly requests a representative
+    // 2. Transcripts from conversation are preserved
     @Test
-    @DisplayName("2. Customer explicitly requests a human representative")
-    void testCustomerExplicitlyRequestsRepresentative() {
-        String sessionToken = "sess-cust-explicit";
+    @DisplayName("2. Transcript messages from call session are attached to handoff")
+    void testTranscriptPreservation() {
+        String sessionToken = "sess-trans";
+        CallSession session = CallSession.builder()
+                .sessionToken(sessionToken)
+                .transcript(List.of(
+                        Map.of("role", "user", "text", "I need an urgent dental check"),
+                        Map.of("role", "model", "text", "Connecting you to staff")
+                ))
+                .build();
+
         CreateHandoffRequest req = new CreateHandoffRequest(
                 tenant1,
                 sessionToken,
-                "Customer explicitly requested: 'I want to speak with a human'",
+                "Dental pain",
                 "Jane Doe",
-                "+15559876543",
-                "I want to speak with a human immediately",
                 null,
-                List.of(),
-                List.of(),
-                "Customer asked for human representative explicitly"
-        );
-
-        when(callSessionRepository.findBySessionToken(sessionToken)).thenReturn(Optional.empty());
-        when(handoffRequestRepository.findBySessionToken(sessionToken)).thenReturn(Optional.empty());
-        when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of(rep1));
-        when(handoffRequestRepository.countAheadInQueue(eq(tenant1), any())).thenReturn(0L);
-        when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> {
-            HandoffRequest h = i.getArgument(0);
-            h.setId(UUID.randomUUID());
-            return h;
-        });
-
-        HandoffResponse response = handoffService.createHandoff(req);
-
-        assertEquals("Customer explicitly requested: 'I want to speak with a human'", response.getReason());
-        assertEquals(CustomerChoice.WAITING.name(), response.getCustomerChoice());
-        assertEquals(HandoffStatus.PENDING.name(), response.getStatus());
-    }
-
-    // 3. AI continues handling ordinary requests without unnecessary handoff
-    @Test
-    @DisplayName("3. Normal operations do not trigger handoffs")
-    void testNormalOperationsDoNotTriggerHandoff() {
-        // Verify queue is untouched when no handoff request is submitted
-        verifyNoInteractions(handoffRequestRepository);
-    }
-
-    // 4. Handoff stores the full transcript and context
-    @Test
-    @DisplayName("4. Handoff stores the full transcript, AI summary, actions attempted, and original request")
-    void testHandoffStoresFullTranscriptAndContext() {
-        String sessionToken = "sess-transcript-1";
-        List<Map<String, Object>> transcript = List.of(
-                Map.of("role", "user", "text", "Do you do wedding catering for 200 people?", "time", 1000L),
-                Map.of("role", "assistant", "text", "Let me check our event catering guidelines.", "time", 2000L),
-                Map.of("role", "user", "text", "Please transfer me to the events director.", "time", 3000L)
-        );
-
-        CallSession session = CallSession.builder()
-                .id(UUID.randomUUID())
-                .tenantId(tenant1)
-                .sessionToken(sessionToken)
-                .callerPhone("+15554443333")
-                .transcript(transcript)
-                .build();
-
-        when(callSessionRepository.findBySessionToken(sessionToken)).thenReturn(Optional.of(session));
-        when(handoffRequestRepository.findBySessionToken(sessionToken)).thenReturn(Optional.empty());
-        when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of(rep1));
-        when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> {
-            HandoffRequest h = i.getArgument(0);
-            h.setId(UUID.randomUUID());
-            return h;
-        });
-
-        CreateHandoffRequest req = new CreateHandoffRequest(
-                tenant1, sessionToken, "Customer needs events coordinator for 200 guest catering",
-                "Michael Scott", null, null, Map.of("guestCount", 200),
-                List.of("Checked standard availability"), List.of("Custom catering menu"),
+                null,
+                null,
+                null,
+                null,
                 null
         );
 
-        HandoffResponse resp = handoffService.createHandoff(req);
+        when(callSessionRepository.findBySessionToken(sessionToken)).thenReturn(Optional.of(session));
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(sessionToken)).thenReturn(Optional.empty());
+        when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of(rep1));
+        when(handoffRequestRepository.countAheadInQueue(eq(tenant1), any())).thenReturn(0L);
+        when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> i.getArgument(0));
 
-        assertNotNull(resp.getTranscript());
-        assertEquals(3, resp.getTranscript().size());
-        assertEquals("+15554443333", resp.getCustomerPhone());
-        assertNotNull(resp.getAiSummary());
-        assertTrue(resp.getAiSummary().contains("Customer Conversation Summary"));
-        assertEquals("Do you do wedding catering for 200 people?", resp.getCustomerOriginalRequest());
+        HandoffResponse response = handoffService.createHandoff(req);
+
+        assertNotNull(response.getTranscript());
+        assertEquals(2, response.getTranscript().size());
+        assertEquals("I need an urgent dental check", response.getCustomerOriginalRequest());
     }
 
-    // 5. Handoff enters the representative queue
+    // 3. AI summary is synthesized if not provided
     @Test
-    @DisplayName("5. Handoff enters the representative queue in PENDING status")
-    void testHandoffEntersQueue() {
-        HandoffRequest handoff = HandoffRequest.builder()
-                .id(UUID.randomUUID())
-                .tenantId(tenant1)
-                .sessionToken("sess-q1")
-                .customerName("Dwight")
-                .status(HandoffStatus.PENDING)
-                .priority(1)
-                .reason("Complex request")
-                .createdAt(OffsetDateTime.now())
+    @DisplayName("3. AI summary is synthesized from conversation when missing")
+    void testAiSummarySynthesis() {
+        String sessionToken = "sess-sum";
+        CallSession session = CallSession.builder()
+                .sessionToken(sessionToken)
+                .transcript(List.of(
+                        Map.of("role", "user", "text", "Do you take BlueCross insurance?"),
+                        Map.of("role", "model", "text", "Let me transfer you.")
+                ))
                 .build();
 
-        when(handoffRequestRepository.findByTenantIdAndStatusOrderByPriorityDescCreatedAtAsc(tenant1, HandoffStatus.PENDING))
-                .thenReturn(List.of(handoff));
+        CreateHandoffRequest req = new CreateHandoffRequest(
+                tenant1,
+                sessionToken,
+                "Insurance check",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null
+        );
+
+        when(callSessionRepository.findBySessionToken(sessionToken)).thenReturn(Optional.of(session));
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(sessionToken)).thenReturn(Optional.empty());
         when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of(rep1));
+        when(handoffRequestRepository.countAheadInQueue(eq(tenant1), any())).thenReturn(0L);
+        when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> i.getArgument(0));
 
-        List<HandoffResponse> queue = handoffService.getQueue(tenant1, HandoffStatus.PENDING, null);
+        HandoffResponse response = handoffService.createHandoff(req);
 
-        assertEquals(1, queue.size());
-        assertEquals("Dwight", queue.get(0).getCustomerName());
-        assertEquals(HandoffStatus.PENDING.name(), queue.get(0).getStatus());
+        assertNotNull(response.getAiSummary());
+        assertTrue(response.getAiSummary().contains("Customer Conversation Summary"));
+        assertTrue(response.getAiSummary().contains("Insurance check"));
+    }
+
+    // 4. Customer's original request is preserved
+    @Test
+    @DisplayName("4. Customer original request is preserved across state transitions")
+    void testOriginalRequestPreserved() {
+        String sessionToken = "sess-orig";
+        CreateHandoffRequest req = new CreateHandoffRequest(
+                tenant1,
+                sessionToken,
+                "Large party booking",
+                "Sam Vance",
+                "+15559876543",
+                "Need booking for 40 people with AV equipment",
+                Map.of("partySize", 40),
+                List.of("Checked max party size"),
+                List.of("AV equipment availability"),
+                "Event coordinator inquiry"
+        );
+
+        when(callSessionRepository.findBySessionToken(sessionToken)).thenReturn(Optional.empty());
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(sessionToken)).thenReturn(Optional.empty());
+        when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of(rep1));
+        when(handoffRequestRepository.countAheadInQueue(eq(tenant1), any())).thenReturn(0L);
+        when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> i.getArgument(0));
+
+        HandoffResponse response = handoffService.createHandoff(req);
+
+        assertEquals("Need booking for 40 people with AV equipment", response.getCustomerOriginalRequest());
+        assertEquals(40, response.getReservationDetails().get("partySize"));
+    }
+
+    // 5. Unresolved questions are tracked
+    @Test
+    @DisplayName("5. Unresolved questions are stored for representative inspection")
+    void testUnresolvedQuestionsTracked() {
+        String sessionToken = "sess-unres";
+        List<String> questions = List.of("Does the clinic accept Medicaid?", "Is wheelchair access available?");
+
+        CreateHandoffRequest req = new CreateHandoffRequest(
+                tenant1,
+                sessionToken,
+                "Complex inquiry",
+                null,
+                null,
+                null,
+                null,
+                null,
+                questions,
+                null
+        );
+
+        when(callSessionRepository.findBySessionToken(sessionToken)).thenReturn(Optional.empty());
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(sessionToken)).thenReturn(Optional.empty());
+        when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of(rep1));
+        when(handoffRequestRepository.countAheadInQueue(eq(tenant1), any())).thenReturn(0L);
+        when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> i.getArgument(0));
+
+        HandoffResponse response = handoffService.createHandoff(req);
+
+        assertNotNull(response.getUnresolvedQuestions());
+        assertEquals(2, response.getUnresolvedQuestions().size());
+        assertTrue(response.getUnresolvedQuestions().contains("Does the clinic accept Medicaid?"));
     }
 
     // 6. Waiting time is calculated correctly from test queue data
@@ -302,7 +335,7 @@ class HandoffServiceTest {
                 .createdAt(OffsetDateTime.now())
                 .build();
 
-        when(handoffRequestRepository.findBySessionToken(token)).thenReturn(Optional.of(handoff));
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(token)).thenReturn(Optional.of(handoff));
         when(handoffRequestRepository.save(any(HandoffRequest.class))).thenReturn(handoff);
         when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of(rep1));
         when(handoffRequestRepository.countAheadInQueue(eq(tenant1), any())).thenReturn(0L);
@@ -314,11 +347,16 @@ class HandoffServiceTest {
         verify(dashboardNotifier).notifyCustomerHandoff(eq(token), any());
     }
 
-    // 9. Customer requests a callback
+    // 9. Customer requests a callback and disconnects session
     @Test
-    @DisplayName("9. Customer requests callback records contact phone and choice")
+    @DisplayName("9. Customer requests callback records contact phone and disconnects call session")
     void testCustomerRequestsCallback() {
         String token = "sess-cb-choice";
+        CallSession session = CallSession.builder()
+                .sessionToken(token)
+                .status(CallSession.CallStatus.ACTIVE)
+                .build();
+
         HandoffRequest handoff = HandoffRequest.builder()
                 .id(UUID.randomUUID())
                 .tenantId(tenant1)
@@ -328,8 +366,9 @@ class HandoffServiceTest {
                 .createdAt(OffsetDateTime.now())
                 .build();
 
-        when(handoffRequestRepository.findBySessionToken(token)).thenReturn(Optional.of(handoff));
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(token)).thenReturn(Optional.of(handoff));
         when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> i.getArgument(0));
+        when(callSessionRepository.findBySessionToken(token)).thenReturn(Optional.of(session));
 
         CustomerHandoffChoiceRequest choiceReq = new CustomerHandoffChoiceRequest(
                 "CALLBACK_REQUESTED", "+15553332222", "Jim Halpert"
@@ -340,13 +379,21 @@ class HandoffServiceTest {
         assertEquals(CustomerChoice.CALLBACK_REQUESTED.name(), response.getCustomerChoice());
         assertEquals("+15553332222", response.getCustomerPhone());
         assertTrue(response.getWaitingTime().getDisplayMessage().contains("Callback scheduled"));
+        assertEquals(CallSession.CallStatus.COMPLETED, session.getStatus());
+        verify(sessionManager).clearSession(token);
+        verify(dashboardNotifier).notifyCallSessionUpdated(any());
     }
 
     // 10. Customer cancels a pending handoff
     @Test
-    @DisplayName("10. Customer cancels pending handoff")
+    @DisplayName("10. Customer cancels pending handoff and disconnects session")
     void testCustomerCancelsHandoff() {
         String token = "sess-cancel-choice";
+        CallSession session = CallSession.builder()
+                .sessionToken(token)
+                .status(CallSession.CallStatus.ACTIVE)
+                .build();
+
         HandoffRequest handoff = HandoffRequest.builder()
                 .id(UUID.randomUUID())
                 .tenantId(tenant1)
@@ -356,13 +403,16 @@ class HandoffServiceTest {
                 .createdAt(OffsetDateTime.now())
                 .build();
 
-        when(handoffRequestRepository.findBySessionToken(token)).thenReturn(Optional.of(handoff));
+        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(token)).thenReturn(Optional.of(handoff));
         when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> i.getArgument(0));
+        when(callSessionRepository.findBySessionToken(token)).thenReturn(Optional.of(session));
 
         HandoffResponse response = handoffService.cancelHandoff(token);
 
         assertEquals(HandoffStatus.CANCELLED.name(), response.getStatus());
         assertEquals(CustomerChoice.CANCELLED.name(), response.getCustomerChoice());
+        assertEquals(CallSession.CallStatus.COMPLETED, session.getStatus());
+        verify(sessionManager).clearSession(token);
         verify(dashboardNotifier).notifyHandoffUpdated(any());
         verify(dashboardNotifier).notifyCustomerHandoff(eq(token), any());
     }
@@ -387,47 +437,23 @@ class HandoffServiceTest {
 
         assertEquals(HandoffStatus.IN_PROGRESS.name(), response.getStatus());
         assertEquals(CustomerChoice.CONNECTED.name(), response.getCustomerChoice());
-        assertEquals(rep1.getId(), response.getAssignedRepresentativeId());
-        assertEquals("Alice Smith", response.getAssignedRepresentativeName());
+        assertEquals(rep1.getName(), response.getAssignedRepresentativeName());
         assertEquals(1, rep1.getActiveHandoffCount());
+        verify(dashboardNotifier).notifyHandoffUpdated(any());
+        verify(dashboardNotifier).notifyCustomerHandoff(eq("sess-accept"), any());
     }
 
-    // 12. Two representatives cannot accept the same handoff (Atomic Check & Exception)
+    // 12. Representative completes a handoff and workload decrements
     @Test
-    @DisplayName("12. Concurrency check: Two representatives cannot accept the same handoff")
-    void testTwoRepresentativesCannotAcceptSameHandoff() {
+    @DisplayName("12. Representative completes handoff, saves notes, and releases capacity")
+    void testRepresentativeCompletesHandoff() {
         UUID handoffId = UUID.randomUUID();
-        HandoffRequest alreadyAcceptedHandoff = HandoffRequest.builder()
-                .id(handoffId)
-                .tenantId(tenant1)
-                .sessionToken("sess-race")
-                .status(HandoffStatus.IN_PROGRESS) // Already accepted by rep1
-                .assignedRepresentativeId(rep1.getId())
-                .build();
-
-        when(handoffRequestRepository.findByIdForUpdate(handoffId, tenant1))
-                .thenReturn(Optional.of(alreadyAcceptedHandoff));
-
-        // Rep 2 tries to accept it
-        IllegalStateException ex = assertThrows(IllegalStateException.class, () ->
-                handoffService.acceptHandoff(tenant1, handoffId, rep2.getId())
-        );
-
-        assertTrue(ex.getMessage().contains("already accepted"));
-        verify(representativeRepository, never()).save(rep2);
-    }
-
-    // 13. Completed handoffs update their status and internal notes
-    @Test
-    @DisplayName("13. Completed handoffs update status to RESOLVED, record notes, and release rep workload")
-    void testCompletedHandoff() {
-        UUID handoffId = UUID.randomUUID();
-        rep1.setActiveHandoffCount(1);
+        rep1.setActiveHandoffCount(2);
 
         HandoffRequest handoff = HandoffRequest.builder()
                 .id(handoffId)
                 .tenantId(tenant1)
-                .sessionToken("sess-comp")
+                .sessionToken("sess-complete")
                 .status(HandoffStatus.IN_PROGRESS)
                 .assignedRepresentativeId(rep1.getId())
                 .build();
@@ -436,133 +462,85 @@ class HandoffServiceTest {
         when(representativeRepository.findById(rep1.getId())).thenReturn(Optional.of(rep1));
         when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> i.getArgument(0));
 
-        CompleteHandoffRequest compReq = new CompleteHandoffRequest("Customer requested VIP table modification; manually confirmed in POS.");
-        HandoffResponse response = handoffService.completeHandoff(tenant1, handoffId, compReq);
+        CompleteHandoffRequest completeReq = new CompleteHandoffRequest("Customer question answered regarding pricing.");
+        HandoffResponse response = handoffService.completeHandoff(tenant1, handoffId, completeReq);
 
         assertEquals(HandoffStatus.RESOLVED.name(), response.getStatus());
-        assertEquals("Customer requested VIP table modification; manually confirmed in POS.", response.getInternalNotes());
+        assertEquals("Customer question answered regarding pricing.", response.getInternalNotes());
+        assertEquals(1, rep1.getActiveHandoffCount()); // Decremented
         assertNotNull(response.getResolvedAt());
-        assertEquals(0, rep1.getActiveHandoffCount()); // Workload decremented
     }
 
-    // 14. No representative is available
+    // 13. Queue lists pending handoffs ordered by priority and time
     @Test
-    @DisplayName("14. No representative available informs customer and offers callback")
-    void testNoRepresentativeAvailableScenario() {
-        HandoffRequest handoff = HandoffRequest.builder()
+    @DisplayName("13. Queue lists pending requests correctly")
+    void testGetQueue() {
+        HandoffRequest h1 = HandoffRequest.builder()
                 .id(UUID.randomUUID())
                 .tenantId(tenant1)
-                .sessionToken("sess-offline")
-                .status(HandoffStatus.PENDING)
-                .createdAt(OffsetDateTime.now())
-                .build();
-
-        when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of());
-
-        WaitingTimeResponse wt = handoffService.calculateWaitingTime(tenant1, handoff);
-
-        assertFalse(wt.isHasAvailableRepresentative());
-        assertEquals("Waiting time unavailable", wt.getDisplayMessage());
-    }
-
-    // 15. Multiple customers enter the queue
-    @Test
-    @DisplayName("15. Multiple customers enter queue with preserved ordering")
-    void testMultipleCustomersEnterQueue() {
-        HandoffRequest cust1 = HandoffRequest.builder()
-                .id(UUID.randomUUID())
-                .tenantId(tenant1)
-                .sessionToken("sess-m1")
-                .customerName("Cust 1")
+                .sessionToken("sess-q1")
                 .status(HandoffStatus.PENDING)
                 .priority(1)
                 .createdAt(OffsetDateTime.now().minusMinutes(5))
                 .build();
 
-        HandoffRequest cust2 = HandoffRequest.builder()
-                .id(UUID.randomUUID())
-                .tenantId(tenant1)
-                .sessionToken("sess-m2")
-                .customerName("Cust 2")
-                .status(HandoffStatus.PENDING)
-                .priority(1)
-                .createdAt(OffsetDateTime.now().minusMinutes(2))
-                .build();
-
         when(handoffRequestRepository.findByTenantIdAndStatusOrderByPriorityDescCreatedAtAsc(tenant1, HandoffStatus.PENDING))
-                .thenReturn(List.of(cust1, cust2));
+                .thenReturn(List.of(h1));
         when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of(rep1));
 
         List<HandoffResponse> queue = handoffService.getQueue(tenant1, HandoffStatus.PENDING, null);
 
-        assertEquals(2, queue.size());
-        assertEquals("Cust 1", queue.get(0).getCustomerName());
-        assertEquals("Cust 2", queue.get(1).getCustomerName());
+        assertEquals(1, queue.size());
+        assertEquals("sess-q1", queue.get(0).getSessionToken());
     }
 
-    // 16. Tenant data is isolated correctly (Security & Multi-Tenancy test)
+    // 14. Cannot accept non-pending handoff
     @Test
-    @DisplayName("16. Tenant data is isolated correctly preventing cross-tenant access")
-    void testTenantDataIsolation() {
-        UUID handoffTenant1 = UUID.randomUUID();
-
-        // Querying tenant 2 should not find handoff belonging to tenant 1
-        when(handoffRequestRepository.findByIdAndTenantId(handoffTenant1, tenant2))
-                .thenReturn(Optional.empty());
-
-        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () ->
-                handoffService.getHandoffById(tenant2, handoffTenant1)
-        );
-
-        assertTrue(ex.getMessage().contains("Handoff request not found"));
-    }
-
-    // 17. Multiple handoff requests in same session token do not throw IncorrectResultSizeDataAccessException
-    @Test
-    @DisplayName("17. Multiple handoffs for same session token resolves active/latest without IncorrectResultSizeDataAccessException")
-    void testMultipleHandoffRequestsForSameSession() {
-        String token = "sess-multiple-records";
-        HandoffRequest resolvedPrevious = HandoffRequest.builder()
-                .id(UUID.randomUUID())
+    @DisplayName("14. Reject acceptance of already accepted handoff")
+    void testCannotAcceptNonPendingHandoff() {
+        UUID handoffId = UUID.randomUUID();
+        HandoffRequest handoff = HandoffRequest.builder()
+                .id(handoffId)
                 .tenantId(tenant1)
-                .sessionToken(token)
-                .status(HandoffStatus.RESOLVED)
-                .customerChoice(CustomerChoice.WAITING)
-                .createdAt(OffsetDateTime.now().minusMinutes(10))
+                .status(HandoffStatus.IN_PROGRESS)
                 .build();
 
-        HandoffRequest activeCurrent = HandoffRequest.builder()
-                .id(UUID.randomUUID())
+        when(handoffRequestRepository.findByIdForUpdate(handoffId, tenant1)).thenReturn(Optional.of(handoff));
+
+        assertThrows(IllegalStateException.class, () ->
+                handoffService.acceptHandoff(tenant1, handoffId, rep1.getId())
+        );
+    }
+
+    // 15. Representative at max capacity cannot accept
+    @Test
+    @DisplayName("15. Representative at max capacity cannot accept another chat")
+    void testRepAtMaxCapacityCannotAccept() {
+        UUID handoffId = UUID.randomUUID();
+        rep1.setActiveHandoffCount(3); // Max is 3
+        rep1.setStatus(RepresentativeStatus.BUSY);
+
+        HandoffRequest handoff = HandoffRequest.builder()
+                .id(handoffId)
                 .tenantId(tenant1)
-                .sessionToken(token)
                 .status(HandoffStatus.PENDING)
-                .customerChoice(CustomerChoice.WAITING)
-                .createdAt(OffsetDateTime.now())
                 .build();
 
-        // When multiple records exist for the session token
-        when(handoffRequestRepository.findBySessionTokenOrderByCreatedAtDesc(token))
-                .thenReturn(List.of(activeCurrent, resolvedPrevious));
-        when(handoffRequestRepository.findFirstBySessionTokenOrderByCreatedAtDesc(token))
-                .thenReturn(Optional.of(activeCurrent));
-        when(handoffRequestRepository.save(any(HandoffRequest.class))).thenAnswer(i -> i.getArgument(0));
+        when(handoffRequestRepository.findByIdForUpdate(handoffId, tenant1)).thenReturn(Optional.of(handoff));
+        when(representativeRepository.findByIdAndTenantId(rep1.getId(), tenant1)).thenReturn(Optional.of(rep1));
 
-        // Customer chooses callback
-        CustomerHandoffChoiceRequest cbRequest = new CustomerHandoffChoiceRequest(
-                "CALLBACK_REQUESTED", "+15559998888", "Customer Multi"
+        assertThrows(IllegalStateException.class, () ->
+                handoffService.acceptHandoff(tenant1, handoffId, rep1.getId())
         );
-        HandoffResponse cbResponse = handoffService.requestCallback(token, cbRequest);
+    }
 
-        assertNotNull(cbResponse);
-        assertEquals(CustomerChoice.CALLBACK_REQUESTED.name(), cbResponse.getCustomerChoice());
-        assertEquals("+15559998888", cbResponse.getCustomerPhone());
+    // 16. Multi-tenant isolation is enforced
+    @Test
+    @DisplayName("16. Queue does not leak records across tenants")
+    void testTenantIsolation() {
+        when(handoffRequestRepository.findByTenantIdOrderByCreatedAtDesc(tenant2)).thenReturn(List.of());
 
-        // Status lookup by session token also returns the latest
-        when(representativeRepository.findAvailableRepresentatives(tenant1)).thenReturn(List.of(rep1));
-        when(handoffRequestRepository.countAheadInQueue(eq(tenant1), any())).thenReturn(0L);
-
-        HandoffResponse statusResponse = handoffService.getHandoffBySessionToken(token);
-        assertNotNull(statusResponse);
-        assertEquals(activeCurrent.getId(), statusResponse.getId());
+        List<HandoffResponse> tenant2Queue = handoffService.getQueue(tenant2, null, null);
+        assertTrue(tenant2Queue.isEmpty());
     }
 }

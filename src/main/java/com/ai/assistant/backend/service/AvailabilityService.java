@@ -120,7 +120,22 @@ public class AvailabilityService {
     public void reserveCapacity(UUID tenantId, LocalDate date, LocalTime time, int partySize) {
         ensureSlotsExist(tenantId, date);
         AvailabilitySlot slot = slotRepository.findByTenantIdAndSlotDateAndStartTime(tenantId, date, time)
-                .orElseThrow(() -> new IllegalArgumentException("Slot not found for " + date + " at " + time));
+                .orElseGet(() -> {
+                    // If exact slot was not created by opening/closing sequence (e.g. ad-hoc time or custom intervals),
+                    // create slot on-demand with default 30-min window
+                    LocalTime endTime = time.plusMinutes(30);
+                    AvailabilitySlot newSlot = AvailabilitySlot.builder()
+                            .tenantId(tenantId)
+                            .slotDate(date)
+                            .startTime(time)
+                            .endTime(endTime)
+                            .totalCapacity(20)
+                            .bookedCount(0)
+                            .isBlocked(false)
+                            .build();
+                    log.info("Created on-demand slot for tenant {} on {} at {}", tenantId, date, time);
+                    return slotRepository.save(newSlot);
+                });
 
         if (Boolean.TRUE.equals(slot.getIsBlocked())) {
             throw new IllegalStateException("Slot is blocked for reservations at " + time);
